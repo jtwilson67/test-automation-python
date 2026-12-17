@@ -1,0 +1,195 @@
+
+I need to build a Python CLI script using ast + an LLM API + pytest—and build a working repo that scans any Python project, generates edge-case tests, runs them, and outputs a coverage/bug report.
+Found 15 web pages
+I'll outline a working repository structure and the key implementation details for each component. The core idea is to use AST to extract function signatures and source code, send that to an LLM with a structured prompt to generate edge-case tests, then programmatically run pytest and coverage to produce a report.
+
+Repository Structure
+text
+test-edge-gen/
+├── pyproject.toml
+├── README.md
+├── src/test_edge_gen/
+│   ├── __init__.py
+│   ├── cli.py              # CLI entry point
+│   ├── ast_scanner.py      # AST parsing & context extraction
+│   ├── llm_client.py       # LLM API wrapper
+│   ├── test_runner.py      # Programmatic pytest + coverage
+│   └── report.py           # Format & output report
+└── tests/                  # Self-tests
+1. AST Scanner (ast_scanner.py)
+Use ast.parse and ast.walk to find function definitions. For each function, extract the name, arguments, annotations, docstring, and the source code segment. The source segment is crucial for the LLM to understand logic.
+
+python
+import ast
+import inspect
+from pathlib import Path
+
+def scan_file(filepath: Path) -> list[dict]:
+    source = filepath.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    functions = []
+    
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func_source = ast.get_source_segment(source, node)
+            functions.append({
+                "name": node.name,
+                "lineno": node.lineno,
+                "args": [a.arg for a in node.args.args],
+                "annotations": {a.arg: ast.unparse(a.annotation) 
+                               for a in node.args.args if a.annotation},
+                "docstring": ast.get_docstring(node),
+                "source": func_source,
+            })
+    return functions
+
+def scan_project(root: Path) -> dict[str, list]:
+    results = {}
+    for py_file in root.rglob("*.py"):
+        # Skip virtual envs, tests, cache
+        if any(p in py_file.parts for p in ("venv", ".venv", "__pycache__", "tests")):
+            continue
+        results[str(py_file)] = scan_file(py_file)
+    return results
+2. LLM Client (llm_client.py)
+Use the OpenAI-compatible API (works with OpenAI, Anthropic via proxy, Ollama, etc.). The prompt must instruct the model to output only valid Python test code using pytest, focusing on edge cases (empty inputs, boundary values, exceptions).
+
+python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    api_key=os.getenv("LLM_API_KEY"),
+    base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"),
+)
+
+def generate_tests(func_info: dict, model: str = "gpt-4o-mini") -> str:
+    prompt = f"""Generate pytest test cases for this function. Focus on edge cases.
+Function:
+{func_info['source']}
+
+Rules:
+- Output ONLY Python code, no markdown.
+- Import the function from its module path.
+- Use pytest.raises for exception cases.
+- Test empty inputs, zero, negative, None, large values if applicable.
+"""
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.3,
+    )
+    return resp.choices[0].message.content
+3. Test Runner (test_runner.py)
+Use pytest.main() to run tests in-process. To collect results, pass a custom plugin object with pytest_runtest_logreport. Coverage can be measured by wrapping the pytest call with coverage.Coverage.
+
+python
+import pytest
+from coverage import Coverage
+from pathlib import Path
+
+class ResultCollector:
+    def __init__(self):
+        self.results = []
+    def pytest_runtest_logreport(self, report):
+        if report.when == "call":
+            self.results.append({
+                "nodeid": report.nodeid,
+                "outcome": report.outcome,  # passed/failed/skipped
+                "longrepr": str(report.longrepr) if report.failed else None,
+                "duration": report.duration,
+            })
+
+def run_tests_and_coverage(test_dir: Path, source_dir: Path) -> tuple[list, dict]:
+    collector = ResultCollector()
+    cov = Coverage(source=[str(source_dir)])
+    
+    cov.start()
+    pytest.main(["-p", "no:terminal", str(test_dir), "-q"], plugins=[collector])
+    cov.stop()
+    
+    # Get coverage summary per file
+    data = cov.get_data()
+    coverage_info = {}
+    for filename in data.measured_files():
+        analysis = cov.analysis2(filename)
+        coverage_info[filename] = {
+            "statements": len(analysis[1]),
+            "missing": len(analysis[3]),
+            "percent": round((1 - len(analysis[3]) / max(len(analysis[1]), 1)) * 100, 1),
+        }
+    
+    return collector.results, coverage_info
+4. Report Generation (report.py)
+Merge pytest results with coverage data. A "bug report" here means tests that failed (which may indicate a bug in the source or an incorrect test) and functions with low coverage (indicating untested paths).
+
+python
+def build_report(test_results: list, coverage_info: dict, ast_info: dict) -> dict:
+    failures = [r for r in test_results if r["outcome"] == "failed"]
+    
+    low_coverage = [
+        {"file": f, "percent": c["percent"]} 
+        for f, c in coverage_info.items() 
+        if c["percent"] < 80
+    ]
+    
+    return {
+        "summary": {
+            "total_tests": len(test_results),
+            "passed": sum(1 for r in test_results if r["outcome"] == "passed"),
+            "failed": len(failures),
+        },
+        "failures": failures,
+        "low_coverage_files": low_coverage,
+        "coverage": coverage_info,
+    }
+5. CLI (cli.py)
+Wire everything together. The CLI should accept a project path, scan it, generate tests for each function, write them to a temporary test directory, run them, and print the report.
+
+python
+import argparse
+import tempfile
+from pathlib import Path
+from .ast_scanner import scan_project
+from .llm_client import generate_tests
+from .test_runner import run_tests_and_coverage
+from .report import build_report
+import json
+
+def main():
+    parser = argparse.ArgumentParser(description="AST + LLM edge-case test generator")
+    parser.add_argument("project", type=Path, help="Path to Python project")
+    parser.add_argument("--output", type=Path, default=Path("report.json"))
+    args = parser.parse_args()
+    
+    # 1. Scan
+    ast_data = scan_project(args.project)
+    
+    # 2. Generate tests
+    with tempfile.TemporaryDirectory() as tmpdir:
+        test_dir = Path(tmpdir)
+        for filepath, funcs in ast_data.items():
+            for func in funcs:
+                code = generate_tests(func)
+                test_file = test_dir / f"test_{func['name']}.py"
+                test_file.write_text(code)
+        
+        # 3. Run with coverage
+        results, coverage = run_tests_and_coverage(test_dir, args.project)
+    
+    # 4. Report
+    report = build_report(results, coverage, ast_data)
+    args.output.write_text(json.dumps(report, indent=2))
+    print(f"Report written to {args.output}")
+    print(f"Tests: {report['summary']['passed']} passed, {report['summary']['failed']} failed")
+Key Considerations
+Module Import Path: Generated tests need to import the target function correctly. In the prompt, include the file path and tell the LLM to use sys.path.insert or a dynamic import if the module isn't installed. Alternatively, run pytest with PYTHONPATH set to the project root.
+
+Self-Healing: LLMs often generate syntactically valid but semantically wrong tests. A retry loop that feeds the failure back to the LLM (as shown in diff2test ) can improve results, but adds complexity. For a v1, start simple.
+
+Coverage Source: The Coverage(source=[...]) argument must point to the actual source directory, not the temp test directory, or coverage will measure the wrong files.
+
+Existing Tools: testpilot-ai and testgen-ai already implement similar pipelines. Reviewing their source code (both are on PyPI/GitHub) can save implementation time, especially for the AST extraction and CLI wiring details.
+
+This structure gives you a working foundation. The most fragile part is the LLM output—start with a strict prompt and a small set of simple functions to validate the pipeline before scaling to an entire project.
+

@@ -1,0 +1,147 @@
+The core idea is to use AST to extract function signatures and 
+source code, send that to an LLM with a structured prompt to 
+generate edge-case tests, then programmatically run pytest and 
+coverage to produce a report.
+
+* pip install -e requires either a setup.py, setup.cfg, or a 
+pyproject.toml with a build backend declared. You're missing 
+the build configuration. Here's the fix:
+    Check what you actually have:
+bash
+ls -la
+    You should see pyproject.toml. If it's missing, or if it 
+    exists but doesn't declare a build system, pip can't do an 
+    editable install.
+
+    Minimal working pyproject.toml:
+    Create (or replace) pyproject.toml in the project root with 
+    this:
+toml
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "test-edge-gen"
+version = "0.1.0"
+description = "AST + LLM edge-case test generator"
+requires-python = ">=3.9"
+dependencies = [
+    "openai>=1.0,<2.49",
+    "pytest>=7,<9",
+    "coverage>=7,<8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest-cov",
+]
+
+[project.scripts]
+test-edge-gen = "test_edge_gen.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+*Why each piece matters
+[build-system] — this is what pip is looking for. Without it, 
+pip falls back to legacy setup.py, which you may not have.
+[project] — PEP 621 metadata. setuptools>=61 is required to read 
+this table.
+[tool.setuptools.packages.find] where = ["src"] — because your 
+package lives in src/test_edge_gen/, setuptools needs to be told 
+to look there. Without this, the editable install will succeed 
+but import test_edge_gen will fail.
+[project.scripts] — gives you the test-edge-gen console command.
+pytest>=7,<9 — pins to a 3.9-compatible line (pytest 9 requires 
+3.10+).
+coverage>=7,<8 — safe for 3.9.
+
+*Editable install with where = ["src"] requires this structure:
+test-edge-gen/
+├── pyproject.toml
+└── src/
+    └── test_edge_gen/
+        ├── __init__.py
+        ├── cli.py
+        ├── ast_scanner.py
+        ├── llm_client.py
+        ├── test_runner.py
+        └── report.py
+
+
+
+REPOSITORY STRUCTURE
+test-edge-gen/
+├── pyproject.toml
+├── README.md
+├── src/test_edge_gen/
+│   ├── __init__.py
+│   ├── cli.py              # CLI entry point
+│   ├── ast_scanner.py      # AST parsing & context extraction
+│   ├── llm_client.py       # LLM API wrapper
+│   ├── test_runner.py      # Programmatic pytest + coverage
+│   └── report.py           # Format & output report
+└── tests/                  # Self-tests
+
+* ast_scanner.py:
+Use ast.parse and ast.walk to find function definitions. 
+For each function, extract the name, arguments, annotations, 
+docstring, and the source code segment. The source segment is 
+crucial for the LLM to understand logic.
+
+* llm_client.py:
+Use the OpenAI-compatible API (works with OpenAI, Anthropic via 
+proxy, Ollama, etc.). The prompt must instruct the model to 
+output only valid Python test code using pytest, focusing on 
+edge cases (empty inputs, boundary values, exceptions).
+
+*test_runner.py:
+Use pytest.main() to run tests in-process. To collect results, 
+pass a custom plugin object with pytest_runtest_logreport. 
+Coverage can be measured by wrapping the pytest call with 
+coverage.Coverage.
+
+*report.py:
+Merge pytest results with coverage data. A "bug report" here 
+means tests that failed (which may indicate a bug in the source 
+or an incorrect test) and functions with low coverage (indicating 
+untested paths).
+
+*Wire everything together. The CLI should accept a project path, 
+scan it, generate tests for each function, write them to a 
+temporary test directory, run them, and print the report.
+
+
+
+
+
+
+
+*Key Considerations
+Module Import Path: Generated tests need to import the target 
+function correctly. In the prompt, include the file path and 
+tell the LLM to use sys.path.insert or a dynamic import if the 
+module isn't installed. Alternatively, run pytest with PYTHONPATH 
+set to the project root.
+
+Self-Healing: LLMs often generate syntactically valid but 
+semantically wrong tests. A retry loop that feeds the failure 
+back to the LLM (as shown in diff2test ) can improve results, 
+but adds complexity. For a v1, start simple.
+
+Coverage Source: The Coverage(source=[...]) argument must point 
+to the actual source directory, not the temp test directory, or 
+coverage will measure the wrong files.
+
+Existing Tools: testpilot-ai and testgen-ai already implement 
+similar pipelines. Reviewing their source code 
+(both are on PyPI/GitHub) can save implementation time, 
+especially for the AST extraction and CLI wiring details.
+
+This structure gives you a working foundation. The most fragile 
+part is the LLM output—start with a strict prompt and a small set 
+of simple functions to validate the pipeline before scaling to 
+an entire project.
+
+

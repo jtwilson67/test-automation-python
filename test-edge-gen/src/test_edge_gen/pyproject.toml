@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "test-edge-gen"
+version = "0.1.0"
+description = "AST + LLM edge-case test generator"
+requires-python = ">=3.9"
+dependencies = [
+    "openai>=1.0,<2.49",
+    "pytest>=7,<9",
+    "coverage>=7,<8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest-cov",
+]
+
+[project.scripts]
+test-edge-gen = "test_edge_gen.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

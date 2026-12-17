@@ -1,0 +1,10 @@
+# Folders with generated or local-only data
+data/
+logs/
+
+# Python cache (automatic Python artifacts)
+__pycache__/
+*.pyc
+
+# Secrets file (local only, not committed)
+config/settings.env
